@@ -1,0 +1,1 @@
+"""ActivityWatch MCP server."""

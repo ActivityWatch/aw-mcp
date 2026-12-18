@@ -1,0 +1,379 @@
+"""httpx client wrapping the ActivityWatch REST API."""
+
+import os
+from bisect import bisect_right
+from datetime import datetime, timedelta, UTC
+
+import httpx
+from aw_client.classes import default_classes
+from aw_client.queries import DesktopQueryParams, canonicalEvents
+from aw_core.models import Event
+from aw_transform import filter_period_intersect, period_union
+
+from .models import (
+    ActivitySummary,
+    AfkEvent,
+    AfkStatus,
+    AppUsage,
+    CanonicalEvent,
+    CurrentActivity,
+    Timeline,
+    TimelineEvent,
+    WindowEvent,
+)
+
+_DURATION_SUFFIXES = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+}
+
+
+def _parse_since(since: str, now: datetime | None = None) -> datetime:
+    """Parse a relative duration string ('2h', '30m') or ISO 8601 datetime."""
+    since = since.strip()
+    for suffix, multiplier in _DURATION_SUFFIXES.items():
+        if since.endswith(suffix):
+            try:
+                value = float(since[: -len(suffix)])
+                return (now or datetime.now(UTC)) - timedelta(
+                    seconds=value * multiplier
+                )
+            except ValueError:
+                break
+    # Try ISO 8601
+    try:
+        dt = datetime.fromisoformat(since)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid 'since' value: {since!r}. "
+            "Use a relative duration (e.g. '2h', '30m', '1d') or ISO 8601 datetime."
+        ) from e
+
+
+def _parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _clip_events(raw_events: list[dict], start: datetime, end: datetime) -> list[Event]:
+    """REST selects overlapping events but does not trim their durations."""
+    if start >= end:
+        raise ValueError("start must be before end")
+    clipped = []
+    for raw in raw_events:
+        event = Event(**raw)
+        clipped_start = max(start, event.timestamp)
+        clipped_end = min(end, event.timestamp + event.duration)
+        if clipped_start < clipped_end:
+            clipped.append(
+                Event(
+                    timestamp=clipped_start,
+                    duration=clipped_end - clipped_start,
+                    data=event.data,
+                )
+            )
+    return clipped
+
+
+def _seconds(events: list[Event]) -> float:
+    return sum(event.duration.total_seconds() for event in events)
+
+
+def _covered_seconds(events: list[Event], coverage: list[Event]) -> float:
+    """Count coverage per raw event, including overlapping window records.
+
+    Coverage must be sorted and disjoint. Prefix durations avoid rescanning
+    every coverage interval for every window record.
+    """
+    starts = [event.timestamp for event in coverage]
+    prefix = [0.0]
+    for event in coverage:
+        prefix.append(prefix[-1] + event.duration.total_seconds())
+
+    def covered_until(timestamp: datetime) -> float:
+        index = bisect_right(starts, timestamp) - 1
+        if index < 0:
+            return 0.0
+        return prefix[index] + min(
+            (timestamp - starts[index]).total_seconds(),
+            coverage[index].duration.total_seconds(),
+        )
+
+    return sum(
+        covered_until(event.timestamp + event.duration) - covered_until(event.timestamp)
+        for event in events
+    )
+
+
+def _parse_window_event(raw: dict) -> WindowEvent:
+    return WindowEvent(
+        timestamp=datetime.fromisoformat(raw["timestamp"]),
+        duration=raw["duration"],
+        app=raw["data"].get("app", "unknown"),
+        title=raw["data"].get("title", ""),
+    )
+
+
+def _parse_afk_event(raw: dict) -> AfkEvent:
+    return AfkEvent(
+        timestamp=datetime.fromisoformat(raw["timestamp"]),
+        duration=raw["duration"],
+        status=raw["data"].get("status", "unknown"),
+    )
+
+
+def _parse_canonical_event(raw: dict) -> CanonicalEvent:
+    data = raw.get("data", raw)
+    category = data.get("$category", raw.get("$category", []))
+    if isinstance(category, str):
+        category = [category]
+    if not isinstance(category, list):
+        raise ValueError("canonical event category must be a list or string")
+    return CanonicalEvent(
+        timestamp=datetime.fromisoformat(raw["timestamp"]),
+        duration=float(raw["duration"]),
+        app=str(data.get("app", "unknown")),
+        category=tuple(str(part) for part in category),
+    )
+
+
+class ActivityWatchClient:
+    def __init__(self, host: str | None = None, port: int | None = None) -> None:
+        self.host = host or os.environ.get("AW_HOST", "127.0.0.1")
+        self.port = port or int(os.environ.get("AW_PORT", "5600"))
+        self.base_url = f"http://{self.host}:{self.port}/api/0"
+        self._hostname: str | None = os.environ.get("AW_HOSTNAME")
+        self._client = httpx.Client(timeout=5.0)
+
+    def _get(self, path: str, **params) -> list[dict]:
+        try:
+            resp = self._client.get(f"{self.base_url}{path}", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, list) else [data]
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
+                "Is ActivityWatch running?"
+            ) from e
+
+    def _get_obj(self, path: str, **params) -> dict:
+        try:
+            resp = self._client.get(f"{self.base_url}{path}", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
+                "Is ActivityWatch running?"
+            ) from e
+
+    def _post_query(self, query: str, start: datetime, end: datetime) -> list:
+        if start.tzinfo is None or end.tzinfo is None:
+            raise ValueError("start/end must be timezone-aware")
+        payload = {
+            "timeperiods": [f"{start.isoformat()}/{end.isoformat()}"],
+            "query": query.splitlines(),
+        }
+        try:
+            response = self._client.post(f"{self.base_url}/query/", json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data if isinstance(data, list) else []
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
+                "Is ActivityWatch running?"
+            ) from e
+
+    def hostname(self) -> str:
+        if self._hostname is None:
+            info = self._get_obj("/info")
+            self._hostname = info["hostname"]
+        return self._hostname
+
+    def _window_bucket(self) -> str:
+        return f"aw-watcher-window_{self.hostname()}"
+
+    def _afk_bucket(self) -> str:
+        return f"aw-watcher-afk_{self.hostname()}"
+
+    def get_current_activity(self) -> CurrentActivity:
+        now = datetime.now(UTC)
+        window_events = self._get(f"/buckets/{self._window_bucket()}/events", limit=1)
+        afk_events = self._get(f"/buckets/{self._afk_bucket()}/events", limit=1)
+
+        if not window_events:
+            return CurrentActivity(
+                app="unknown",
+                title="",
+                afk_status="unknown",
+                since_timestamp=now.isoformat(),
+                since_seconds_ago=0,
+            )
+
+        w = _parse_window_event(window_events[0])
+        afk_status = "unknown"
+        if afk_events:
+            afk_status = afk_events[0]["data"].get("status", "unknown")
+
+        since_ago = (now - w.timestamp).total_seconds()
+        return CurrentActivity(
+            app=w.app,
+            title=w.title,
+            afk_status=afk_status,
+            since_timestamp=w.timestamp.isoformat(),
+            since_seconds_ago=round(since_ago, 1),
+        )
+
+    def get_activity_summary(self, since: str = "2h") -> ActivitySummary:
+        end = datetime.now(UTC)
+        start = _parse_since(since, now=end)
+        if start >= end:
+            raise ValueError("since must be before the current time")
+        params = {"start": start.isoformat(), "end": end.isoformat(), "limit": 10000}
+        window_events = _clip_events(
+            self._get(f"/buckets/{self._window_bucket()}/events", **params), start, end
+        )
+        try:
+            raw_afk = self._get(f"/buckets/{self._afk_bucket()}/events", **params)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            raw_afk = []
+        afk_events = _clip_events(raw_afk, start, end)
+
+        app_seconds: dict[str, float] = {}
+        for event in window_events:
+            app = event.data.get("app", "unknown")
+            app_seconds[app] = app_seconds.get(app, 0) + event.duration.total_seconds()
+        total = _seconds(window_events)
+
+        # Union duplicate coverage before intersecting it with observed windows.
+        active_events = [e for e in afk_events if e.data.get("status") == "not-afk"]
+        idle_events = [e for e in afk_events if e.data.get("status") == "afk"]
+        active_coverage = period_union(active_events, [])
+        idle_coverage = period_union(idle_events, [])
+        conflicts = filter_period_intersect(active_coverage, idle_coverage)
+        conflict_seconds = _covered_seconds(window_events, conflicts)
+        active_seconds = _covered_seconds(window_events, active_coverage)
+        afk_seconds = _covered_seconds(window_events, idle_coverage)
+        # Contradictory states are unknown, not counted as both active and idle.
+        active_seconds -= conflict_seconds
+        afk_seconds -= conflict_seconds
+        unknown_seconds = total - active_seconds - afk_seconds
+
+        apps = [
+            AppUsage(
+                app=app,
+                seconds=round(secs, 1),
+                percentage=round(100 * secs / total, 1) if total > 0 else 0,
+            )
+            for app, secs in sorted(app_seconds.items(), key=lambda x: -x[1])
+        ]
+
+        return ActivitySummary(
+            total_seconds=round(total, 1),
+            apps=apps,
+            afk_seconds=round(afk_seconds, 1),
+            active_seconds=round(active_seconds, 1),
+            unknown_seconds=round(unknown_seconds, 1),
+        )
+
+    def get_timeline(self, start: str, end: str) -> Timeline:
+        start_dt = _parse_timestamp(start)
+        end_dt = _parse_timestamp(end)
+        if start_dt >= end_dt:
+            raise ValueError("start must be before end")
+        window_events = _clip_events(
+            self._get(
+                f"/buckets/{self._window_bucket()}/events",
+                start=start_dt.isoformat(),
+                end=end_dt.isoformat(),
+                limit=10000,
+            ),
+            start_dt,
+            end_dt,
+        )
+
+        events = [
+            TimelineEvent(
+                timestamp=event.timestamp.isoformat(),
+                duration=event.duration.total_seconds(),
+                app=event.data.get("app", "unknown"),
+                title=event.data.get("title", ""),
+            )
+            for event in sorted(window_events, key=lambda event: event.timestamp)
+        ]
+        total = sum(e.duration for e in events)
+        return Timeline(events=events, total_seconds=round(total, 1))
+
+    def get_canonical_events(
+        self,
+        start: datetime,
+        end: datetime,
+        hostname: str | None = None,
+    ) -> list[CanonicalEvent]:
+        """Return categorized events using aw-client's canonical AQL builder."""
+        hostname = hostname or self.hostname()
+        try:
+            raw_classes = self._get("/settings/classes")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            raw_classes = []
+        classes = [
+            (item["name"], item["rule"]) for item in raw_classes if item is not None
+        ] or default_classes
+        query = canonicalEvents(
+            DesktopQueryParams(
+                bid_window=f"aw-watcher-window_{hostname}",
+                bid_afk=f"aw-watcher-afk_{hostname}",
+                classes=classes,
+            )
+        )
+        result = self._post_query(f"{query}\nRETURN = events;", start, end)
+        if not result or not isinstance(result[0], list):
+            raise ValueError("malformed canonical query result")
+        return [_parse_canonical_event(event) for event in result[0]]
+
+    def get_afk_events(self, start: datetime, end: datetime) -> list[AfkEvent]:
+        """Return AFK intervals in chronological order for local reduction."""
+        raw_events = self._get(
+            f"/buckets/{self._afk_bucket()}/events",
+            start=start.isoformat(),
+            end=end.isoformat(),
+            limit=10000,
+        )
+        return sorted(
+            (_parse_afk_event(raw) for raw in raw_events),
+            key=lambda event: event.timestamp,
+        )
+
+    def get_afk_status(self) -> AfkStatus:
+        afk_events = self._get(f"/buckets/{self._afk_bucket()}/events", limit=1)
+
+        if not afk_events:
+            return AfkStatus(status="unknown", duration_seconds=0, since_timestamp="")
+
+        raw = afk_events[0]
+        return AfkStatus(
+            status=raw["data"].get("status", "unknown"),
+            duration_seconds=round(raw["duration"], 1),
+            since_timestamp=raw["timestamp"],
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
