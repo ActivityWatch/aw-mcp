@@ -1,8 +1,12 @@
 """httpx client wrapping the ActivityWatch REST API."""
 
+import json
+import logging
 import os
+import re
 from bisect import bisect_right
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 from aw_client.classes import default_classes
@@ -28,6 +32,66 @@ _DURATION_SUFFIXES = {
     "h": 3600,
     "d": 86400,
 }
+
+logger = logging.getLogger(__name__)
+
+
+def _escape_semicolons(regex: str) -> str:
+    """Rewrite every ``;`` in ``regex`` as ``\\x3b`` so AQL does not split on it."""
+    out: list[str] = []
+    i = 0
+    while i < len(regex):
+        ch = regex[i]
+        if ch == "\\" and i + 1 < len(regex):
+            nxt = regex[i + 1]
+            out.append("\\x3b" if nxt == ";" else ch + nxt)
+            i += 2
+            continue
+        out.append("\\x3b" if ch == ";" else ch)
+        i += 1
+    return "".join(out)
+
+
+def _aql_safe_rule(rule: Any) -> Any:
+    """Rewrite a category rule regex so it survives aw-server's AQL parser unchanged."""
+    if not (isinstance(rule, list) and len(rule) >= 2 and isinstance(rule[1], dict)):
+        return rule
+    regex = rule[1].get("regex")
+    if not isinstance(regex, str):
+        return rule
+    regex = _escape_semicolons(regex)
+    if regex.endswith("\\"):
+        regex += "(?:)"
+    if regex == rule[1]["regex"]:
+        return rule
+    return [rule[0], {**rule[1], "regex": regex}, *rule[2:]]
+
+
+def _aql_unsendable_name(rule: Any) -> bool:
+    """Whether ``rule``'s category name has a trailing backslash that would unclose an AQL string."""
+    name = rule[0] if isinstance(rule, list) and rule else None
+    if not isinstance(name, list):
+        return False
+    return any(isinstance(part, str) and part.endswith("\\") for part in name)
+
+
+def _aql_category_rules(rules: list[list[Any]]) -> str:
+    """Render category rules as an AQL literal with literal Unicode (ensure_ascii=False).
+
+    aw-client's canonicalEvents() uses json.dumps(..., ensure_ascii=True), which emits
+    \\uXXXX escapes that AQL does not decode (fixed upstream in aw-client#161, unreleased).
+    """
+    safe_rules: list[Any] = []
+    for rule in rules:
+        safe = _aql_safe_rule(rule)
+        if ";" in json.dumps(safe, ensure_ascii=False) or _aql_unsendable_name(safe):
+            logger.warning(
+                "Skipping category rule %r: ';' or trailing '\\' in name cannot be sent in AQL",
+                rule[0] if isinstance(rule, list) and rule else rule,
+            )
+            continue
+        safe_rules.append(safe)
+    return re.sub(r"\\\\", r"\\", json.dumps(safe_rules, ensure_ascii=False))
 
 
 def _parse_since(since: str, now: datetime | None = None) -> datetime:
@@ -329,16 +393,45 @@ class ActivityWatchClient:
                 raise
             raw_classes = []
         classes = [
-            (item["name"], item["rule"]) for item in raw_classes if item is not None
-        ] or default_classes
+            [list(item["name"]), item["rule"]]
+            for item in raw_classes
+            if item is not None
+        ] or [[list(name), rule] for name, rule in default_classes]
+        bid_window = f"aw-watcher-window_{hostname}"
+        bid_afk = f"aw-watcher-afk_{hostname}"
+        # Pass the rules through so canonicalEvents() does not fetch server settings
+        # itself (aw-client >= 0.5.15 calls get_classes() for any falsy classes), then
+        # swap its ensure_ascii=True encoding for our own literal-Unicode rendering.
         query = canonicalEvents(
             DesktopQueryParams(
-                bid_window=f"aw-watcher-window_{hostname}",
-                bid_afk=f"aw-watcher-afk_{hostname}",
+                bid_window=bid_window,
+                bid_afk=bid_afk,
                 classes=classes,
             )
         )
-        result = self._post_query(f"{query}\nRETURN = events;", start, end)
+        # find_bucket() substring-matches (host "A" would read "AB"'s bucket); pin exact ids.
+        for bucket in (bid_window, bid_afk):
+            query = query.replace(f'find_bucket("{bucket}")', f'"{bucket}"')
+        if "find_bucket(" in query:
+            raise RuntimeError("canonicalEvents emitted an unpinned find_bucket()")
+        rules_aql = _aql_category_rules(classes)
+        categorize_marker = "events = categorize(events, "
+        lines = query.splitlines()
+        replaced = 0
+        for index, line in enumerate(lines):
+            if line.strip().startswith(categorize_marker):
+                lines[index] = f"events = categorize(events, {rules_aql});"
+                replaced += 1
+        if replaced != 1:
+            raise RuntimeError(
+                f"expected one categorize() step from canonicalEvents, found {replaced}"
+            )
+        query = "\n".join(lines)
+        result = self._post_query(
+            f"{query}\nRETURN = events;",
+            start,
+            end,
+        )
         if not result or not isinstance(result[0], list):
             raise ValueError("malformed canonical query result")
         return [_parse_canonical_event(event) for event in result[0]]

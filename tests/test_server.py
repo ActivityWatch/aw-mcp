@@ -1,5 +1,6 @@
 """Tests for the MCP server tool definitions."""
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
@@ -324,3 +325,14 @@ def test_invalid_timeline_range_returns_json_error():
             get_timeline(start="2026-10-21T13:00:00Z", end="2026-10-21T12:00:00Z")
         )
     assert result == {"error": "start must be before end"}
+
+
+def test_every_tool_declares_itself_read_only():
+    """Clients decide from this whether a call was a lookup or an action."""
+    from aw_mcp.server import mcp
+
+    tools = asyncio.run(mcp.list_tools())
+    assert tools
+    assert [
+        t.name for t in tools if not (t.annotations and t.annotations.readOnlyHint)
+    ] == []
