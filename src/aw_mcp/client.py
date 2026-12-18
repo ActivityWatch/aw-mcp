@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from bisect import bisect_right
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -399,11 +399,14 @@ class ActivityWatchClient:
         ] or [[list(name), rule] for name, rule in default_classes]
         bid_window = f"aw-watcher-window_{hostname}"
         bid_afk = f"aw-watcher-afk_{hostname}"
+        # Pass the rules through so canonicalEvents() does not fetch server settings
+        # itself (aw-client >= 0.5.15 calls get_classes() for any falsy classes), then
+        # swap its ensure_ascii=True encoding for our own literal-Unicode rendering.
         query = canonicalEvents(
             DesktopQueryParams(
                 bid_window=bid_window,
                 bid_afk=bid_afk,
-                classes=[],
+                classes=classes,
             )
         )
         # find_bucket() substring-matches (host "A" would read "AB"'s bucket); pin exact ids.
@@ -412,8 +415,20 @@ class ActivityWatchClient:
         if "find_bucket(" in query:
             raise RuntimeError("canonicalEvents emitted an unpinned find_bucket()")
         rules_aql = _aql_category_rules(classes)
+        categorize_marker = "events = categorize(events, "
+        lines = query.splitlines()
+        replaced = 0
+        for index, line in enumerate(lines):
+            if line.strip().startswith(categorize_marker):
+                lines[index] = f"events = categorize(events, {rules_aql});"
+                replaced += 1
+        if replaced != 1:
+            raise RuntimeError(
+                f"expected one categorize() step from canonicalEvents, found {replaced}"
+            )
+        query = "\n".join(lines)
         result = self._post_query(
-            f"{query}\nevents = categorize(events, {rules_aql});\nRETURN = events;",
+            f"{query}\nRETURN = events;",
             start,
             end,
         )
