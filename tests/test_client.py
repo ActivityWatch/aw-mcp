@@ -299,3 +299,60 @@ def test_canonical_categories_use_configured_server(settings, monkeypatch):
     finally:
         client.close()
     assert seen == ["/api/0/settings/classes", "/api/0/query/"]
+
+
+def test_get_canonical_events_non_ascii_and_pinned_buckets():
+    import json
+    from datetime import datetime
+    import httpx
+
+    seen_queries: list[str] = []
+    settings = [
+        {
+            "name": ["Person", "Bjäreholt"],
+            "rule": {"type": "regex", "regex": r"Bjäreholt|foo;bar|C:\\"},
+        },
+        {
+            "name": ["Bad;Name"],
+            "rule": {"type": "regex", "regex": "skipme"},
+        },
+        {
+            "name": ["Dev", "C:\\"],
+            "rule": {"type": "regex", "regex": "skipme2"},
+        },
+    ]
+
+    def respond(request):
+        if request.url.path.endswith("/settings/classes"):
+            return httpx.Response(200, json=settings)
+        assert request.url.path.endswith("/query/")
+        query = "\n".join(json.loads(request.content)["query"])
+        seen_queries.append(query)
+        return httpx.Response(200, json=[[]])
+
+    client = ActivityWatchClient(host="configured.invalid", port=1234)
+    client._client.close()
+    client._client = httpx.Client(transport=httpx.MockTransport(respond))
+    try:
+        client.get_canonical_events(
+            datetime(2026, 12, 17, 10, tzinfo=UTC),
+            datetime(2026, 12, 17, 11, tzinfo=UTC),
+            hostname="A",
+        )
+    finally:
+        client.close()
+
+    assert len(seen_queries) == 1
+    query = seen_queries[0]
+    # Exact bucket ids pinned — no substring-matching find_bucket()
+    assert "find_bucket(" not in query
+    assert 'query_bucket("aw-watcher-window_A")' in query
+    assert 'query_bucket("aw-watcher-afk_A")' in query
+    # Non-ASCII rules preserved literally (AQL does not decode \uXXXX)
+    assert "Bjäreholt" in query
+    assert "\\u00e4" not in query
+    # Semicolon in regex escaped, trailing backslash guarded, semicolon in name skipped
+    assert "foo\\x3bbar" in query
+    assert "C:\\\\(?:)" in query
+    assert "Bad;Name" not in query
+    assert "skipme2" not in query
