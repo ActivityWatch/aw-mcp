@@ -356,3 +356,26 @@ def test_get_canonical_events_non_ascii_and_pinned_buckets():
     assert "C:\\\\(?:)" in query
     assert "Bad;Name" not in query
     assert "skipme2" not in query
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        [["Q"], {"type": "regex", "regex": '\\"'}],
+        [["Q"], {"type": "regex", "regex": '\\\\"'}],
+        [["Q"], {"type": "regex", "regex": '"hi"'}],
+        [["Q"], {"type": "regex", "regex": "a\\\\b\\d+"}],
+        [['Say "hi"'], {"type": "regex", "regex": "x"}],
+    ],
+)
+def test_category_rules_round_trip_through_aql_parser(rule):
+    """aw-server's AQL parser decodes only \\" in strings; quotes and backslashes survive."""
+    from datetime import datetime
+
+    from aw_query.query2 import query
+
+    from aw_mcp.client import _aql_category_rules
+
+    now = datetime.now(UTC)
+    literal = _aql_category_rules([rule])
+    assert query("t", f"RETURN = {literal};", now, now, None) == [rule]
