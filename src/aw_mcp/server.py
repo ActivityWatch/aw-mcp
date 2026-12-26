@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from .client import ActivityWatchClient
 from .enrichment import (
@@ -14,6 +15,8 @@ from .enrichment import (
 )
 
 mcp = FastMCP("activitywatch")
+# Lets clients list these calls as retrieved context (gptme/gptme#6450).
+READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _client: ActivityWatchClient | None = None
 _screen_context_provider: ScreenContextProvider | None = None
 
@@ -38,7 +41,7 @@ def _to_dict(obj: Any) -> Any:
     return obj
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_current_activity() -> str:
     """Get the most recent window event and AFK status from ActivityWatch.
 
@@ -52,7 +55,7 @@ def get_current_activity() -> str:
         return json.dumps({"error": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_activity_summary(since: str = "2h") -> str:
     """Get aggregate time per application for a time window.
 
@@ -72,7 +75,7 @@ def get_activity_summary(since: str = "2h") -> str:
         return json.dumps({"error": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_timeline(start: str, end: str) -> str:
     """Get the raw window-event sequence clipped to a time window, in chronological order.
 
@@ -89,7 +92,7 @@ def get_timeline(start: str, end: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_enriched_timeline(
     start: str,
     end: str,
@@ -123,7 +126,7 @@ def get_enriched_timeline(
         return json.dumps({"error": str(e)})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_afk_status() -> str:
     """Get the current AFK (idle) status and how long the user has been in that state.
 
