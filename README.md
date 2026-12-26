@@ -130,4 +130,4 @@ you intend to expose to the test process.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](https://github.com/ActivityWatch/aw-mcp/blob/master/LICENSE).
