@@ -66,8 +66,9 @@ def get_activity_summary(since: str = "2h") -> str:
                '1d', or an ISO 8601 datetime string. Default: '2h'. A datetime
                without a UTC offset is read as UTC, so include the user's offset.
 
-    Returns raw window/app time, observed active and idle time, and unknown
-    seconds where AFK coverage is missing or conflicting.
+    Returns raw window/app time, active and idle time, and unknown seconds where
+    AFK coverage is missing or conflicting. Sound in the browser in front, and
+    apps the user marked as always active, count as active without typing.
     """
     try:
         result = _get_client().get_activity_summary(since=since)

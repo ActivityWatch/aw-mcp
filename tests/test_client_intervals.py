@@ -29,6 +29,7 @@ class MemoryAPI:
         self.store = Datastore(MemoryStorage, testing=True)
         self.requests = []
         self.afk_http_status = 200
+        self.settings = {}
         for watcher, event_type in [("window", "currentwindow"), ("afk", "afkstatus")]:
             self.store.create_bucket(
                 f"aw-watcher-{watcher}_test", event_type, "test", "test"
@@ -45,6 +46,13 @@ class MemoryAPI:
 
     def __call__(self, request):
         assert request.method == "GET"
+        if request.url.path == "/api/0/buckets/":
+            return httpx.Response(200, json=self.store.buckets())
+        if request.url.path.startswith("/api/0/settings/"):
+            key = request.url.path.split("/")[4]
+            if key not in self.settings:
+                return httpx.Response(404)
+            return httpx.Response(200, json=self.settings[key])
         bucket_id = request.url.path.split("/")[4]
         params = dict(request.url.params)
         self.requests.append((bucket_id, params))
