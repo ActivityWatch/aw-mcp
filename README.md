@@ -25,7 +25,8 @@ HTTP errors remain errors.
 watcher has recorded nothing for five minutes, for example because it stopped or
 the computer slept. The values are then the last known ones. A timeline of more
 than 10,000 events is refused with a hint, never cut short; summaries always
-cover the whole range. Requests to `localhost` and `127.*` ignore `HTTP_PROXY`.
+cover the whole range. Requests to this
+computer (`localhost` or a loopback address) ignore `HTTP_PROXY`.
 
 ## Behavioral summary library
 

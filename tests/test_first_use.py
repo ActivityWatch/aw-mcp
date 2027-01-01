@@ -106,10 +106,18 @@ def test_no_window_watcher_names_the_bucket_and_the_setting(serve):
         assert "aw-watcher-window_pc" in error and "AW_HOSTNAME" in error
 
 
-def test_slow_server_is_not_called_unreachable(serve):
-    serve(error=httpx.ReadTimeout("timed out"))
+@pytest.mark.parametrize("kind", [httpx.ReadTimeout, httpx.WriteTimeout])
+def test_slow_server_is_not_called_unreachable(serve, kind):
+    serve(error=kind("timed out"))
     error = json.loads(server.get_current_activity())["error"]
     assert "did not answer within 30 seconds" in error
+    assert "if you gave one" in error
+
+
+@pytest.mark.parametrize("kind", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_absent_server_is_called_unreachable(serve, kind):
+    serve(error=kind("refused"))
+    assert "Is ActivityWatch running?" in server.get_current_activity()
 
 
 def test_since_out_of_range_is_an_answer(serve):
@@ -122,7 +130,13 @@ def test_since_out_of_range_is_an_answer(serve):
 
 @pytest.mark.parametrize(
     ("host", "uses_proxy"),
-    [("127.0.0.1", False), ("localhost", False), ("192.168.1.5", True)],
+    [
+        ("127.0.0.1", False),
+        ("localhost", False),
+        ("[::1]", False),
+        ("192.168.1.5", True),
+        ("127.example.com", True),
+    ],
 )
 def test_local_requests_ignore_the_proxy(monkeypatch, host, uses_proxy):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")

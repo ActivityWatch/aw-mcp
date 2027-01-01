@@ -1,5 +1,6 @@
 """httpx client wrapping the ActivityWatch REST API."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -40,6 +41,13 @@ logger = logging.getLogger(__name__)
 _CURRENT_WITHIN_SECONDS = 300
 _MAX_TIMELINE_EVENTS = 10000
 _TIMEOUT_SECONDS = 30.0
+
+
+def _is_this_computer(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
 
 
 class MissingBucketError(ValueError):
@@ -229,17 +237,18 @@ class ActivityWatchClient:
         self.base_url = f"http://{self.host}:{self.port}/api/0"
         self._hostname: str | None = os.environ.get("AW_HOSTNAME")
         # Never send a request for this computer's own data through HTTP_PROXY.
-        local = self.host == "localhost" or self.host.startswith("127.")
         self._client = httpx.Client(
-            timeout=httpx.Timeout(_TIMEOUT_SECONDS, connect=5.0), trust_env=not local
+            timeout=httpx.Timeout(_TIMEOUT_SECONDS, connect=5.0),
+            trust_env=not _is_this_computer(self.host),
         )
 
     def _connection_error(self, error: httpx.TransportError) -> ConnectionError:
         address = f"{self.host}:{self.port}"
-        if isinstance(error, httpx.ReadTimeout):
+        if not isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
             return ConnectionError(
                 f"ActivityWatch at {address} did not answer within "
-                f"{_TIMEOUT_SECONDS:.0f} seconds. Try a shorter time range."
+                f"{_TIMEOUT_SECONDS:.0f} seconds. It may be busy: try again, or "
+                "ask for a shorter time range if you gave one."
             )
         return ConnectionError(
             f"ActivityWatch server not reachable at {address}. "
