@@ -51,6 +51,9 @@ class CurrentActivity:
     afk_status: str
     since_timestamp: str
     since_seconds_ago: float
+    # False when the watcher has stopped: the values are then the last known ones.
+    is_current: bool = True
+    last_seen_seconds_ago: float | None = None
 
 
 @dataclass
@@ -88,6 +91,9 @@ class AfkStatus:
     status: str
     duration_seconds: float
     since_timestamp: str
+    # False when the watcher has stopped: the values are then the last known ones.
+    is_current: bool = True
+    last_seen_seconds_ago: float | None = None
 
 
 @dataclass(frozen=True)
