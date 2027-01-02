@@ -649,7 +649,11 @@ class ActivityWatchClient:
         before_afk = _audible_not_afk_aql(browser_buckets)
         if pattern := self._always_active_pattern():
             # Released aw-client versions have no parameter for this yet.
-            pattern_aql = _escape_semicolons(pattern).replace('"', '\\"')
+            # A trailing backslash would escape the closing quote, same as category rules.
+            pattern_aql = _escape_semicolons(pattern)
+            if pattern_aql.endswith("\\"):
+                pattern_aql += "(?:)"
+            pattern_aql = pattern_aql.replace('"', '\\"')
             before_afk += "".join(
                 f'not_afk = period_union(not_afk, filter_keyvals_regex(events, "{key}", '
                 f'"{pattern_aql}"));\n'

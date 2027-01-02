@@ -142,6 +142,7 @@ def test_sound_in_the_browser_in_front_is_active(caller, browsers, minutes, comp
         (r"\d{4}", 40),
         (2048, 40),  # how older web UIs stored the text "2048"
         ("(", 10),  # not a regex
+        (r"\\", 10),  # a trailing backslash must not end the AQL string
     ],
 )
 def test_always_active_pattern(caller, pattern, minutes):
