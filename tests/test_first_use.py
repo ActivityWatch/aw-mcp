@@ -24,6 +24,10 @@ def serve(monkeypatch):
         def handle(request: httpx.Request) -> httpx.Response:
             if error is not None:
                 raise error
+            if request.url.path == "/api/0/buckets/":
+                return httpx.Response(200, json={})
+            if request.url.path.startswith("/api/0/settings/"):
+                return httpx.Response(404)
             events = window if "window" in request.url.path else afk
             if events is None:
                 return httpx.Response(404, json={"message": "no such bucket"})

@@ -18,7 +18,9 @@ starts are rejected; explicit timeline endpoints may extend into the future.
 Summary totals and per-app durations are raw window time and may sum overlapping
 source records. Active and AFK time count only matching watcher coverage within
 each clipped window event; missing, unrecognized, or contradictory coverage is
-reported as `unknown_seconds`. A missing AFK bucket is unknown coverage; other
+reported as `unknown_seconds`. As on the
+Activity page, sound in a tab of the browser in front and the "always active"
+pattern from the settings count as active time even if nobody types. A missing AFK bucket is unknown coverage; other
 HTTP errors remain errors.
 
 `get_current_activity` and `get_afk_status` set `is_current` to false when the

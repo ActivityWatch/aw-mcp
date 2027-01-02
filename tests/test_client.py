@@ -107,7 +107,8 @@ def test_get_current_activity_mock(monkeypatch):
 
 
 def test_get_activity_summary_mock():
-    responses = [MOCK_WINDOW_EVENTS, MOCK_AFk_EVENTS]
+    # Then the bucket list and the always active pattern, both empty.
+    responses = [MOCK_WINDOW_EVENTS, MOCK_AFk_EVENTS, {}, None]
     call_count = [0]
 
     def side_effect():
@@ -279,6 +280,10 @@ def test_canonical_categories_use_configured_server(settings, monkeypatch):
                 if settings is None
                 else httpx.Response(200, json=settings)
             )
+        if request.url.path.endswith("/buckets/"):
+            return httpx.Response(200, json={})
+        if request.url.path.endswith("/settings/always_active_pattern"):
+            return httpx.Response(404)
         assert request.url.path.endswith("/query/")
         import json
 
@@ -304,7 +309,12 @@ def test_canonical_categories_use_configured_server(settings, monkeypatch):
         )
     finally:
         client.close()
-    assert seen == ["/api/0/settings/classes", "/api/0/query/"]
+    assert seen == [
+        "/api/0/settings/classes",
+        "/api/0/buckets/",
+        "/api/0/settings/always_active_pattern",
+        "/api/0/query/",
+    ]
 
 
 def test_get_canonical_events_non_ascii_and_pinned_buckets():
@@ -331,6 +341,10 @@ def test_get_canonical_events_non_ascii_and_pinned_buckets():
     def respond(request):
         if request.url.path.endswith("/settings/classes"):
             return httpx.Response(200, json=settings)
+        if request.url.path.endswith("/buckets/"):
+            return httpx.Response(200, json={})
+        if request.url.path.endswith("/settings/always_active_pattern"):
+            return httpx.Response(404)
         assert request.url.path.endswith("/query/")
         query = "\n".join(json.loads(request.content)["query"])
         seen_queries.append(query)

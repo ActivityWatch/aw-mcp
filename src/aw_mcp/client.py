@@ -11,9 +11,13 @@ from typing import Any
 
 import httpx
 from aw_client.classes import default_classes
-from aw_client.queries import DesktopQueryParams, canonicalEvents
+from aw_client.queries import (
+    DesktopQueryParams,
+    browser_appnames,
+    canonicalEvents,
+)
 from aw_core.models import Event
-from aw_transform import filter_period_intersect, period_union
+from aw_transform import filter_period_intersect, period_union, union_no_overlap
 
 from .models import (
     ActivitySummary,
@@ -166,6 +170,16 @@ def _seconds(events: list[Event]) -> float:
     return sum(event.duration.total_seconds() for event in events)
 
 
+def _coverage(events: list[Event]) -> list[Event]:
+    """The time ``events`` cover, sorted and disjoint.
+
+    Copies first: period_union() empties the data of the events it is given.
+    """
+    return period_union(
+        [Event(timestamp=e.timestamp, duration=e.duration) for e in events], []
+    )
+
+
 def _covered_seconds(events: list[Event], coverage: list[Event]) -> float:
     """Count coverage per raw event, including overlapping window records.
 
@@ -228,6 +242,70 @@ def _parse_canonical_event(raw: dict) -> CanonicalEvent:
         app=str(data.get("app", "unknown")),
         category=tuple(str(part) for part in category),
     )
+
+
+def _bucket_computer(bucket: dict) -> str | None:
+    """The computer a bucket belongs to, if its watcher recorded it."""
+    hostname = bucket.get("hostname")
+    return hostname if hostname not in (None, "", "unknown") else None
+
+
+# The extension writes ``aw-watcher-web-<browser>_<hostname>``. The browser is
+# only the letters before the first ``_``: a hostname such as ``knowledge-pc``
+# contains ``edge``, and aw-client 0.5.15's ``browsersWithBuckets`` would pair
+# that computer's Chrome bucket with Edge.
+_WATCHER_BROWSER = re.compile(r"^aw-watcher-web-([a-z]+)$")
+
+
+def _browser_of_bucket(bucket_id: str) -> str | None:
+    """Known browser named by the watcher id, ignoring the hostname suffix."""
+    watcher = bucket_id.split("-synced-from-", 1)[0].split("_", 1)[0]
+    match = _WATCHER_BROWSER.fullmatch(watcher)
+    if match is None or match.group(1) not in browser_appnames:
+        return None
+    return match.group(1)
+
+
+def _buckets_by_browser(bucket_ids: list[str]) -> list[tuple[str, list[str]]]:
+    """Every bucket of each known browser, in the order ``bucket_ids`` are given.
+
+    Where two buckets of one browser cover the same time, the earlier one wins,
+    as on the Activity page. A second bucket still counts where the first is quiet.
+    """
+    grouped: dict[str, list[str]] = {}
+    for bucket_id in bucket_ids:
+        name = _browser_of_bucket(bucket_id)
+        if name is not None:
+            grouped.setdefault(name, []).append(bucket_id)
+    return [(name, grouped[name]) for name in browser_appnames if name in grouped]
+
+
+def _audible_not_afk_aql(bucket_ids: list[str]) -> str:
+    """AQL that unions audible time in the front browser into ``not_afk``.
+
+    Released aw-client (0.5.15) does this inside ``canonicalEvents``, but pairs
+    buckets by a substring of the whole id and keeps only the first. This is the
+    same pairing as ``_buckets_by_browser``.
+    """
+    lines: list[str] = []
+    for browser, buckets in _buckets_by_browser(bucket_ids):
+        var = f"sound_{browser}"
+        quoted = [bucket.replace('"', '\\"') for bucket in buckets]
+        lines.append(f'{var} = flood(query_bucket("{quoted[0]}"));')
+        for bucket in quoted[1:]:
+            lines.append(
+                f'{var} = union_no_overlap({var}, flood(query_bucket("{bucket}")));'
+            )
+        names = json.dumps(browser_appnames[browser])
+        lines.append(
+            f"{var} = filter_period_intersect({var}, "
+            f'filter_keyvals(events, "app", {names}));'
+        )
+        lines.append(f'{var} = filter_keyvals({var}, "audible", [true]);')
+        lines.append(f"not_afk = period_union(not_afk, {var});")
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n"
 
 
 class ActivityWatchClient:
@@ -318,6 +396,89 @@ class ActivityWatchClient:
         except MissingBucketError:
             return []
 
+    def _browser_buckets(self, hostname: str) -> list[str]:
+        """Browser buckets whose sound counts as activity on ``hostname``.
+
+        Older browser extensions did not know the computer's name. Their buckets
+        are used only if this is the one computer on the server and has no other
+        browser bucket; else the sound could come from another computer.
+        """
+        buckets = self._get_obj("/buckets/")
+        browsers = {
+            bucket_id: _bucket_computer(bucket)
+            for bucket_id, bucket in buckets.items()
+            if bucket.get("type") == "web.tab.current"
+        }
+        own = [bucket_id for bucket_id, name in browsers.items() if name == hostname]
+        computers = {_bucket_computer(bucket) for bucket in buckets.values()} - {None}
+        if not own and computers == {hostname}:
+            own = [bucket_id for bucket_id, name in browsers.items() if name is None]
+        return sorted(own)
+
+    def _always_active_pattern(self) -> str | None:
+        """Apps and titles that always count as activity, from the web UI's settings."""
+        try:
+            pattern = self._get("/settings/always_active_pattern")[0]
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            return None
+        except IndexError:
+            return None
+        if pattern is None or pattern == "":
+            return None
+        # Older versions of the web UI stored a pattern like `2048` as a number.
+        text = pattern if isinstance(pattern, str) else json.dumps(pattern)
+        try:
+            re.compile(text)
+        except re.error:
+            logger.warning("Ignoring the always active pattern: not a valid regex")
+            return None
+        return text
+
+    def _active_without_keyboard(
+        self, window_events: list[Event], start: datetime, end: datetime
+    ) -> list[Event]:
+        """Time the Activity page counts as active although nobody typed.
+
+        That is sound in a tab of the browser in front, and apps or titles that
+        match the always active pattern.
+        """
+        found: list[Event] = []
+        params = {"start": start.isoformat(), "end": end.isoformat()}
+        for browser, buckets in _buckets_by_browser(
+            self._browser_buckets(self.hostname())
+        ):
+            in_front = [
+                event
+                for event in window_events
+                if event.data.get("app") in browser_appnames[browser]
+            ]
+            if not in_front:
+                continue
+            merged: list[Event] = []
+            for bucket in buckets:
+                tabs = _clip_events(self._bucket_events(bucket, **params), start, end)
+                if not merged:
+                    merged = tabs
+                    continue
+                merged = union_no_overlap(
+                    sorted(merged, key=lambda event: event.timestamp),
+                    sorted(tabs, key=lambda event: event.timestamp),
+                )
+            sound = [tab for tab in merged if tab.data.get("audible") is True]
+            found += filter_period_intersect(_coverage(sound), _coverage(in_front))
+        if pattern := self._always_active_pattern():
+            found += [
+                event
+                for event in window_events
+                if any(
+                    re.search(pattern, str(event.data.get(key, "")))
+                    for key in ("app", "title")
+                )
+            ]
+        return _coverage(found)
+
     def get_current_activity(self) -> CurrentActivity:
         now = datetime.now(UTC)
         window_events = self._bucket_events(self._window_bucket(), limit=1)
@@ -377,10 +538,22 @@ class ActivityWatchClient:
         idle_events = [e for e in afk_events if e.data.get("status") == "afk"]
         active_coverage = period_union(active_events, [])
         idle_coverage = period_union(idle_events, [])
+        # Sound or an always active app settles it: that time is active, whatever
+        # the keyboard says.
+        settled = self._active_without_keyboard(window_events, start, end)
+        idle_seconds_settled = _covered_seconds(
+            window_events, filter_period_intersect(idle_coverage, settled)
+        )
         conflicts = filter_period_intersect(active_coverage, idle_coverage)
         conflict_seconds = _covered_seconds(window_events, conflicts)
-        active_seconds = _covered_seconds(window_events, active_coverage)
+        conflict_seconds -= _covered_seconds(
+            window_events, filter_period_intersect(conflicts, settled)
+        )
+        active_seconds = _covered_seconds(
+            window_events, period_union(active_coverage, settled)
+        )
         afk_seconds = _covered_seconds(window_events, idle_coverage)
+        afk_seconds -= idle_seconds_settled
         # Contradictory states are unknown, not counted as both active and idle.
         active_seconds -= conflict_seconds
         afk_seconds -= conflict_seconds
@@ -457,6 +630,9 @@ class ActivityWatchClient:
         # Pass the rules through so canonicalEvents() does not fetch server settings
         # itself (aw-client >= 0.5.15 calls get_classes() for any falsy classes), then
         # swap its ensure_ascii=True encoding for our own literal-Unicode rendering.
+        # Do not pass bid_browsers. aw-client 0.5.15 pairs them with
+        # browsersWithBuckets, which matches the hostname and keeps one bucket.
+        browser_buckets = self._browser_buckets(hostname)
         query = canonicalEvents(
             DesktopQueryParams(
                 bid_window=bid_window,
@@ -469,6 +645,24 @@ class ActivityWatchClient:
             query = query.replace(f'find_bucket("{bucket}")', f'"{bucket}"')
         if "find_bucket(" in query:
             raise RuntimeError("canonicalEvents emitted an unpinned find_bucket()")
+        afk_marker = "events = filter_period_intersect(events, not_afk);"
+        before_afk = _audible_not_afk_aql(browser_buckets)
+        if pattern := self._always_active_pattern():
+            # Released aw-client versions have no parameter for this yet.
+            # A trailing backslash would escape the closing quote, same as category rules.
+            pattern_aql = _escape_semicolons(pattern)
+            if pattern_aql.endswith("\\"):
+                pattern_aql += "(?:)"
+            pattern_aql = pattern_aql.replace('"', '\\"')
+            before_afk += "".join(
+                f'not_afk = period_union(not_afk, filter_keyvals_regex(events, "{key}", '
+                f'"{pattern_aql}"));\n'
+                for key in ("app", "title")
+            )
+        if before_afk:
+            if query.count(afk_marker) != 1:
+                raise RuntimeError("expected one AFK filter from canonicalEvents")
+            query = query.replace(afk_marker, before_afk + afk_marker)
         rules_aql = _aql_category_rules(classes)
         categorize_marker = "events = categorize(events, "
         lines = query.splitlines()
