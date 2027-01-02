@@ -21,6 +21,13 @@ each clipped window event; missing, unrecognized, or contradictory coverage is
 reported as `unknown_seconds`. A missing AFK bucket is unknown coverage; other
 HTTP errors remain errors.
 
+`get_current_activity` and `get_afk_status` set `is_current` to false when the
+watcher has recorded nothing for five minutes, for example because it stopped or
+the computer slept. The values are then the last known ones. A timeline of more
+than 10,000 events is refused with a hint, never cut short; summaries always
+cover the whole range. Requests to this
+computer (`localhost` or a loopback address) ignore `HTTP_PROXY`.
+
 ## Behavioral summary library
 
 The package also provides a local reduction API for local context consumers;

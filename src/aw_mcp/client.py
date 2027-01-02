@@ -1,5 +1,6 @@
 """httpx client wrapping the ActivityWatch REST API."""
 
+import ipaddress
 import json
 import logging
 import os
@@ -34,6 +35,23 @@ _DURATION_SUFFIXES = {
 }
 
 logger = logging.getLogger(__name__)
+
+# The AFK watcher ends a "not-afk" event at the last key press or mouse move, up to
+# three minutes back by default, so allow more than that before calling data old.
+_CURRENT_WITHIN_SECONDS = 300
+_MAX_TIMELINE_EVENTS = 10000
+_TIMEOUT_SECONDS = 30.0
+
+
+def _is_this_computer(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+class MissingBucketError(ValueError):
+    """The server has no bucket with the expected name."""
 
 
 def _escape_semicolons(regex: str) -> str:
@@ -104,7 +122,7 @@ def _parse_since(since: str, now: datetime | None = None) -> datetime:
                 return (now or datetime.now(UTC)) - timedelta(
                     seconds=value * multiplier
                 )
-            except ValueError:
+            except (ValueError, OverflowError):
                 break
     # Try ISO 8601
     try:
@@ -174,6 +192,12 @@ def _covered_seconds(events: list[Event], coverage: list[Event]) -> float:
     )
 
 
+def _last_seen_seconds(raw: dict, now: datetime) -> float:
+    """Seconds since the watcher last extended this event."""
+    end = datetime.fromisoformat(raw["timestamp"]) + timedelta(seconds=raw["duration"])
+    return max(0.0, (now - end).total_seconds())
+
+
 def _parse_window_event(raw: dict) -> WindowEvent:
     return WindowEvent(
         timestamp=datetime.fromisoformat(raw["timestamp"]),
@@ -212,7 +236,24 @@ class ActivityWatchClient:
         self.port = port or int(os.environ.get("AW_PORT", "5600"))
         self.base_url = f"http://{self.host}:{self.port}/api/0"
         self._hostname: str | None = os.environ.get("AW_HOSTNAME")
-        self._client = httpx.Client(timeout=5.0)
+        # Never send a request for this computer's own data through HTTP_PROXY.
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(_TIMEOUT_SECONDS, connect=5.0),
+            trust_env=not _is_this_computer(self.host),
+        )
+
+    def _connection_error(self, error: httpx.TransportError) -> ConnectionError:
+        address = f"{self.host}:{self.port}"
+        if not isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
+            return ConnectionError(
+                f"ActivityWatch at {address} did not answer within "
+                f"{_TIMEOUT_SECONDS:.0f} seconds. It may be busy: try again, or "
+                "ask for a shorter time range if you gave one."
+            )
+        return ConnectionError(
+            f"ActivityWatch server not reachable at {address}. "
+            "Is ActivityWatch running?"
+        )
 
     def _get(self, path: str, **params) -> list[dict]:
         try:
@@ -220,11 +261,8 @@ class ActivityWatchClient:
             resp.raise_for_status()
             data = resp.json()
             return data if isinstance(data, list) else [data]
-        except httpx.ConnectError as e:
-            raise ConnectionError(
-                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
-                "Is ActivityWatch running?"
-            ) from e
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            raise self._connection_error(e) from e
 
     def _get_obj(self, path: str, **params) -> dict:
         try:
@@ -232,11 +270,8 @@ class ActivityWatchClient:
             resp.raise_for_status()
             data = resp.json()
             return data if isinstance(data, dict) else {}
-        except httpx.ConnectError as e:
-            raise ConnectionError(
-                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
-                "Is ActivityWatch running?"
-            ) from e
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            raise self._connection_error(e) from e
 
     def _post_query(self, query: str, start: datetime, end: datetime) -> list:
         if start.tzinfo is None or end.tzinfo is None:
@@ -250,11 +285,8 @@ class ActivityWatchClient:
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, list) else []
-        except httpx.ConnectError as e:
-            raise ConnectionError(
-                f"ActivityWatch server not reachable at {self.host}:{self.port}. "
-                "Is ActivityWatch running?"
-            ) from e
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            raise self._connection_error(e) from e
 
     def hostname(self) -> str:
         if self._hostname is None:
@@ -268,10 +300,28 @@ class ActivityWatchClient:
     def _afk_bucket(self) -> str:
         return f"aw-watcher-afk_{self.hostname()}"
 
+    def _bucket_events(self, bucket: str, **params) -> list[dict]:
+        try:
+            return self._get(f"/buckets/{bucket}/events", **params)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            raise MissingBucketError(
+                f"ActivityWatch has no bucket '{bucket}'. Is that watcher running? "
+                "If it runs under another hostname, set AW_HOSTNAME to that name."
+            ) from exc
+
+    def _afk_bucket_events(self, **params) -> list[dict]:
+        """AFK events, or none when no AFK watcher has ever run here."""
+        try:
+            return self._bucket_events(self._afk_bucket(), **params)
+        except MissingBucketError:
+            return []
+
     def get_current_activity(self) -> CurrentActivity:
         now = datetime.now(UTC)
-        window_events = self._get(f"/buckets/{self._window_bucket()}/events", limit=1)
-        afk_events = self._get(f"/buckets/{self._afk_bucket()}/events", limit=1)
+        window_events = self._bucket_events(self._window_bucket(), limit=1)
+        afk_events = self._afk_bucket_events(limit=1)
 
         if not window_events:
             return CurrentActivity(
@@ -280,20 +330,27 @@ class ActivityWatchClient:
                 afk_status="unknown",
                 since_timestamp=now.isoformat(),
                 since_seconds_ago=0,
+                is_current=False,
             )
 
         w = _parse_window_event(window_events[0])
         afk_status = "unknown"
-        if afk_events:
+        # An old AFK record says nothing about now.
+        if afk_events and _last_seen_seconds(afk_events[0], now) <= (
+            _CURRENT_WITHIN_SECONDS
+        ):
             afk_status = afk_events[0]["data"].get("status", "unknown")
 
         since_ago = (now - w.timestamp).total_seconds()
+        last_seen = _last_seen_seconds(window_events[0], now)
         return CurrentActivity(
             app=w.app,
             title=w.title,
             afk_status=afk_status,
             since_timestamp=w.timestamp.isoformat(),
             since_seconds_ago=round(since_ago, 1),
+            is_current=last_seen <= _CURRENT_WITHIN_SECONDS,
+            last_seen_seconds_ago=round(last_seen, 1),
         )
 
     def get_activity_summary(self, since: str = "2h") -> ActivitySummary:
@@ -301,17 +358,13 @@ class ActivityWatchClient:
         start = _parse_since(since, now=end)
         if start >= end:
             raise ValueError("since must be before the current time")
-        params = {"start": start.isoformat(), "end": end.isoformat(), "limit": 10000}
+        # No limit: the server returns the newest events first, so a limit would
+        # leave the oldest hours out of the totals without a word.
+        params = {"start": start.isoformat(), "end": end.isoformat()}
         window_events = _clip_events(
-            self._get(f"/buckets/{self._window_bucket()}/events", **params), start, end
+            self._bucket_events(self._window_bucket(), **params), start, end
         )
-        try:
-            raw_afk = self._get(f"/buckets/{self._afk_bucket()}/events", **params)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 404:
-                raise
-            raw_afk = []
-        afk_events = _clip_events(raw_afk, start, end)
+        afk_events = _clip_events(self._afk_bucket_events(**params), start, end)
 
         app_seconds: dict[str, float] = {}
         for event in window_events:
@@ -355,16 +408,18 @@ class ActivityWatchClient:
         end_dt = _parse_timestamp(end)
         if start_dt >= end_dt:
             raise ValueError("start must be before end")
-        window_events = _clip_events(
-            self._get(
-                f"/buckets/{self._window_bucket()}/events",
-                start=start_dt.isoformat(),
-                end=end_dt.isoformat(),
-                limit=10000,
-            ),
-            start_dt,
-            end_dt,
+        raw_events = self._bucket_events(
+            self._window_bucket(),
+            start=start_dt.isoformat(),
+            end=end_dt.isoformat(),
+            limit=_MAX_TIMELINE_EVENTS + 1,
         )
+        if len(raw_events) > _MAX_TIMELINE_EVENTS:
+            raise ValueError(
+                f"More than {_MAX_TIMELINE_EVENTS} events between start and end. Ask "
+                "for a shorter range, or use get_activity_summary for totals."
+            )
+        window_events = _clip_events(raw_events, start_dt, end_dt)
 
         events = [
             TimelineEvent(
@@ -442,7 +497,6 @@ class ActivityWatchClient:
             f"/buckets/{self._afk_bucket()}/events",
             start=start.isoformat(),
             end=end.isoformat(),
-            limit=10000,
         )
         return sorted(
             (_parse_afk_event(raw) for raw in raw_events),
@@ -450,16 +504,25 @@ class ActivityWatchClient:
         )
 
     def get_afk_status(self) -> AfkStatus:
-        afk_events = self._get(f"/buckets/{self._afk_bucket()}/events", limit=1)
+        now = datetime.now(UTC)
+        afk_events = self._afk_bucket_events(limit=1)
 
         if not afk_events:
-            return AfkStatus(status="unknown", duration_seconds=0, since_timestamp="")
+            return AfkStatus(
+                status="unknown",
+                duration_seconds=0,
+                since_timestamp="",
+                is_current=False,
+            )
 
         raw = afk_events[0]
+        last_seen = _last_seen_seconds(raw, now)
         return AfkStatus(
             status=raw["data"].get("status", "unknown"),
             duration_seconds=round(raw["duration"], 1),
             since_timestamp=raw["timestamp"],
+            is_current=last_seen <= _CURRENT_WITHIN_SECONDS,
+            last_seen_seconds_ago=round(last_seen, 1),
         )
 
     def close(self) -> None:

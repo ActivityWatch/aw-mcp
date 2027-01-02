@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from aw_mcp.client import ActivityWatchClient, _parse_since
-from datetime import UTC
+from datetime import UTC, datetime
 
 
 # --- Unit tests for _parse_since ---
@@ -84,7 +84,13 @@ def _make_client_with_mocks(get_side_effect):
     return client
 
 
-def test_get_current_activity_mock():
+def test_get_current_activity_mock(monkeypatch):
+    class JustAfterTheLastEvent(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 7, 24, 22, 32, 5, tzinfo=UTC)
+
+    monkeypatch.setattr("aw_mcp.client.datetime", JustAfterTheLastEvent)
     call_count = [0]
     responses = [MOCK_WINDOW_EVENTS[:1], MOCK_AFk_EVENTS[:1]]
 
