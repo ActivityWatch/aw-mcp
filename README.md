@@ -47,22 +47,23 @@ can fail closed instead of injecting low-quality behavioral context.
 Requires Python 3.12+, `uv`, and a running ActivityWatch server at
 `http://127.0.0.1:5600` (default), with window and AFK watchers collecting data.
 
-**First-release candidate:** `aw-mcp` is not yet published to PyPI. Until the
-first release is published and verified, install from an authorized checkout
-of this source. `pip install aw-mcp` / `uv tool install aw-mcp` are not yet
-a supported installation path for this implementation.
+Install the [PyPI release](https://pypi.org/project/aw-mcp/) as a tool:
 
-From an existing checkout, install using its absolute package path:
+```bash
+uv tool install aw-mcp
+uv tool dir --bin
+```
+
+To run unreleased code, install from a checkout instead:
 
 ```bash
 uv tool install /absolute/path/to/aw-mcp
-uv tool dir --bin
 ```
 
 The package requires MCP SDK 1.x because its `FastMCP` API is incompatible
 with SDK 2.x; the dependency metadata enforces this bound.
 
-The second command prints the executable directory. Use the absolute path to
+`uv tool dir --bin` prints the executable directory. Use the absolute path to
 `aw-mcp` in that directory (`aw-mcp.exe` on Windows) in your MCP client config.
 This avoids depending on the client's working directory or GUI `PATH`.
 `aw-mcp` starts a stdio MCP server; it is not a CLI with a `--help` option.
@@ -136,4 +137,4 @@ you intend to expose to the test process.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](https://github.com/ActivityWatch/aw-mcp/blob/master/LICENSE).
